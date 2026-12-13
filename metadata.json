@@ -1,0 +1,6 @@
+{
+  "name": "HD AR-CONDICIONADOS",
+  "description": "Instalação, higienização, manutenção e venda de ar-condicionado com agendamento online de higienização e atendimento pelo WhatsApp.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
