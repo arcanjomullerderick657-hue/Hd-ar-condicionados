@@ -13,6 +13,26 @@ export interface GoogleCalendarSummary {
   accessRole: string;
 }
 
+export interface GoogleBusyEvent {
+  id: number;
+  calendarId: string;
+  googleEventId: string;
+  date: string;
+  startMinutes: number;
+  endMinutes: number;
+  startTime: string;
+  endTime: string;
+  summary: string;
+  updatedAt: string;
+}
+
+export interface GoogleSyncState {
+  calendarId: string;
+  calendarLabel: string;
+  lastPulledAt: string | null;
+  importedEventsCount: number;
+}
+
 export interface CalendarSettings {
   startHour: string;
   endHour: string;
@@ -126,6 +146,8 @@ export interface AdminDashboardResponse {
   indicators: AdminIndicators;
   bookings: BookingRecord[];
   blocks: BlockedSlot[];
+  googleBusyEvents: GoogleBusyEvent[];
+  googleSyncState: GoogleSyncState;
   settings: CalendarSettings;
   today: string;
 }

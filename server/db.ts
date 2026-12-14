@@ -15,6 +15,8 @@ import type {
   BookingStatus,
   CalendarSettings,
   DayAvailabilityResponse,
+  GoogleBusyEvent,
+  GoogleSyncState,
   GoogleSyncStatus,
   MonthAvailabilityResponse,
   MonthDaySummary,
@@ -105,6 +107,29 @@ db.exec(`
     next_index INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS google_busy_slots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    calendar_id TEXT NOT NULL,
+    google_event_id TEXT NOT NULL,
+    date TEXT NOT NULL,
+    start_minutes INTEGER NOT NULL,
+    end_minutes INTEGER NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    UNIQUE(calendar_id, google_event_id, date)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_google_busy_slots_date
+    ON google_busy_slots(date);
+
+  CREATE TABLE IF NOT EXISTS google_sync_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    calendar_id TEXT NOT NULL DEFAULT 'primary',
+    calendar_label TEXT NOT NULL DEFAULT 'Agenda Principal',
+    last_pulled_at TEXT DEFAULT NULL,
+    imported_events_count INTEGER NOT NULL DEFAULT 0
+  );
 `);
 
 // Migração segura caso o banco já exista da versão anterior
@@ -193,21 +218,32 @@ if (!existingRotation) {
   ).run(new Date().toISOString());
 }
 
-export function getSaoPauloNow(): { date: string; minutesOfDay: number } {
-  const now = new Date();
+const existingGoogleSyncState = db
+  .prepare('SELECT id FROM google_sync_state WHERE id = 1')
+  .get();
+if (!existingGoogleSyncState) {
+  db.prepare(
+    "INSERT INTO google_sync_state (id, calendar_id, calendar_label, last_pulled_at, imported_events_count) VALUES (1, 'primary', 'Agenda Principal', NULL, 0)"
+  ).run();
+}
+
+export function toSaoPauloDateAndMinutes(dateObj: Date): {
+  date: string;
+  minutesOfDay: number;
+} {
   const dateParts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/Sao_Paulo',
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-  }).formatToParts(now);
+  }).formatToParts(dateObj);
 
   const timeParts = new Intl.DateTimeFormat('en-GB', {
     timeZone: 'America/Sao_Paulo',
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
-  }).formatToParts(now);
+  }).formatToParts(dateObj);
 
   const getPart = (parts: Intl.DateTimeFormatPart[], type: string): string =>
     parts.find((p) => p.type === type)?.value ?? '00';
@@ -222,6 +258,10 @@ export function getSaoPauloNow(): { date: string; minutesOfDay: number } {
     date: `${year}-${month}-${day}`,
     minutesOfDay: hour * 60 + minute,
   };
+}
+
+export function getSaoPauloNow(): { date: string; minutesOfDay: number } {
+  return toSaoPauloDateAndMinutes(new Date());
 }
 
 export function isValidDateString(dateStr: string): boolean {
@@ -481,6 +521,17 @@ function getActiveBookingSpansForDate(
     }
   }
 
+  const googleBusyRows = db
+    .prepare('SELECT start_minutes, end_minutes FROM google_busy_slots WHERE date = ?')
+    .all(dateStr) as Array<{ start_minutes: number; end_minutes: number }>;
+
+  for (const g of googleBusyRows) {
+    activeBookingSpans.push({
+      startMin: g.start_minutes,
+      endMin: g.end_minutes,
+    });
+  }
+
   return { activeSlotTimes, activeBookingSpans };
 }
 
@@ -656,6 +707,16 @@ export function getMonthAvailability(
     .prepare('SELECT date, time_slot FROM blocked_slots WHERE date LIKE ?')
     .all(`${prefix}-%`) as Array<{ date: string; time_slot: string }>;
 
+  const monthGoogleBusy = db
+    .prepare(
+      'SELECT date, start_minutes, end_minutes FROM google_busy_slots WHERE date LIKE ?'
+    )
+    .all(`${prefix}-%`) as Array<{
+    date: string;
+    start_minutes: number;
+    end_minutes: number;
+  }>;
+
   const bookingsByDate = new Map<
     string,
     {
@@ -694,6 +755,18 @@ export function getMonthAvailability(
       });
     }
     bookingsByDate.set(b.date, entry);
+  }
+
+  for (const g of monthGoogleBusy) {
+    const entry = bookingsByDate.get(g.date) ?? {
+      activeSlotTimes: new Set<string>(),
+      activeBookingSpans: [],
+    };
+    entry.activeBookingSpans.push({
+      startMin: g.start_minutes,
+      endMin: g.end_minutes,
+    });
+    bookingsByDate.set(g.date, entry);
   }
 
   const blocksByDate = new Map<string, Set<string>>();
@@ -1312,6 +1385,8 @@ export function getAdminDashboardData(params: {
     indicators,
     bookings: rows.map(mapBookingRow),
     blocks,
+    googleBusyEvents: getGoogleBusyEvents(now.date),
+    googleSyncState: getGoogleSyncState(),
     settings: getCalendarSettings(),
     today: now.date,
   };
@@ -1711,6 +1786,158 @@ export function consumeNextWhatsAppNumber(): string {
 
     db.exec('COMMIT');
     return selectedNumber;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+// --- Google Calendar Busy Sync Storage ---
+
+export function getKnownSiteGoogleEventIds(): Set<string> {
+  const rows = db
+    .prepare(
+      'SELECT DISTINCT google_event_id FROM bookings WHERE google_event_id IS NOT NULL'
+    )
+    .all() as Array<{ google_event_id: string }>;
+  return new Set(rows.map((r) => r.google_event_id));
+}
+
+export function getGoogleSyncState(): GoogleSyncState {
+  const row = db
+    .prepare(
+      'SELECT calendar_id, calendar_label, last_pulled_at, imported_events_count FROM google_sync_state WHERE id = 1'
+    )
+    .get() as
+    | {
+        calendar_id: string;
+        calendar_label: string;
+        last_pulled_at: string | null;
+        imported_events_count: number;
+      }
+    | undefined;
+
+  if (!row) {
+    return {
+      calendarId: 'primary',
+      calendarLabel: 'Agenda Principal',
+      lastPulledAt: null,
+      importedEventsCount: 0,
+    };
+  }
+
+  return {
+    calendarId: row.calendar_id,
+    calendarLabel: row.calendar_label,
+    lastPulledAt: row.last_pulled_at,
+    importedEventsCount: row.imported_events_count,
+  };
+}
+
+export function getGoogleBusyEvents(fromDate: string): GoogleBusyEvent[] {
+  const rows = db
+    .prepare(
+      `SELECT id, calendar_id, google_event_id, date, start_minutes, end_minutes, summary, updated_at
+       FROM google_busy_slots
+       WHERE date >= ?
+       ORDER BY date ASC, start_minutes ASC
+       LIMIT 100`
+    )
+    .all(fromDate) as Array<{
+    id: number;
+    calendar_id: string;
+    google_event_id: string;
+    date: string;
+    start_minutes: number;
+    end_minutes: number;
+    summary: string;
+    updated_at: string;
+  }>;
+
+  return rows.map((r) => ({
+    id: r.id,
+    calendarId: r.calendar_id,
+    googleEventId: r.google_event_id,
+    date: r.date,
+    startMinutes: r.start_minutes,
+    endMinutes: r.end_minutes,
+    startTime: r.start_minutes === 0 && r.end_minutes >= 1440 ? '00:00' : minutesToTime(r.start_minutes),
+    endTime: r.end_minutes >= 1440 ? '23:59' : minutesToTime(r.end_minutes),
+    summary: r.summary,
+    updatedAt: r.updated_at,
+  }));
+}
+
+export function replaceGoogleBusySlots(input: {
+  calendarId: string;
+  calendarLabel: string;
+  entries: Array<{
+    googleEventId: string;
+    date: string;
+    startMinutes: number;
+    endMinutes: number;
+    summary: string;
+  }>;
+  uniqueEventsCount: number;
+}): GoogleSyncState {
+  const nowIso = new Date().toISOString();
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM google_busy_slots').run();
+
+    const insertStmt = db.prepare(
+      `INSERT INTO google_busy_slots (calendar_id, google_event_id, date, start_minutes, end_minutes, summary, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(calendar_id, google_event_id, date) DO UPDATE SET
+         start_minutes = MIN(google_busy_slots.start_minutes, excluded.start_minutes),
+         end_minutes = MAX(google_busy_slots.end_minutes, excluded.end_minutes),
+         summary = excluded.summary,
+         updated_at = excluded.updated_at`
+    );
+
+    for (const entry of input.entries) {
+      insertStmt.run(
+        input.calendarId,
+        entry.googleEventId,
+        entry.date,
+        entry.startMinutes,
+        entry.endMinutes,
+        entry.summary.slice(0, 140),
+        nowIso
+      );
+    }
+
+    db.prepare(
+      `UPDATE google_sync_state
+       SET calendar_id = ?, calendar_label = ?, last_pulled_at = ?, imported_events_count = ?
+       WHERE id = 1`
+    ).run(
+      input.calendarId,
+      input.calendarLabel.slice(0, 120),
+      nowIso,
+      input.uniqueEventsCount
+    );
+
+    db.exec('COMMIT');
+    return getGoogleSyncState();
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function clearGoogleBusySlots(): GoogleSyncState {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM google_busy_slots').run();
+    db.prepare(
+      `UPDATE google_sync_state
+       SET last_pulled_at = NULL, imported_events_count = 0
+       WHERE id = 1`
+    ).run();
+    db.exec('COMMIT');
+    return getGoogleSyncState();
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;

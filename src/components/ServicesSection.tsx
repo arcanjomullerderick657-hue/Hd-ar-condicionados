@@ -4,9 +4,13 @@ import { ResilientImage } from './ResilientImage';
 
 interface ServicesSectionProps {
   onBookHigienizacao: () => void;
+  onOpenBtuCalculator?: () => void;
 }
 
-export function ServicesSection({ onBookHigienizacao }: ServicesSectionProps) {
+export function ServicesSection({
+  onBookHigienizacao,
+  onOpenBtuCalculator,
+}: ServicesSectionProps) {
   const services = [
     {
       index: '01.',
@@ -124,16 +128,27 @@ export function ServicesSection({ onBookHigienizacao }: ServicesSectionProps) {
                       <span>{service.buttonLabel}</span>
                     </button>
                   ) : (
-                    <a
-                      href={buildWhatsAppUrl(service.whatsappMessage)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-sm font-semibold text-slate-900 transition-colors hover:border-blue-600 hover:bg-blue-50 hover:text-blue-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
-                    >
-                      <MessageCircle className="h-4 w-4 shrink-0 text-blue-700" />
-                      <span>{service.buttonLabel}</span>
-                      <ArrowUpRight className="h-4 w-4 shrink-0 text-slate-400" />
-                    </a>
+                    <div className="space-y-3">
+                      <a
+                        href={buildWhatsAppUrl(service.whatsappMessage)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-sm font-semibold text-slate-900 transition-colors hover:border-blue-600 hover:bg-blue-50 hover:text-blue-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+                      >
+                        <MessageCircle className="h-4 w-4 shrink-0 text-blue-700" />
+                        <span>{service.buttonLabel}</span>
+                        <ArrowUpRight className="h-4 w-4 shrink-0 text-slate-400" />
+                      </a>
+                      {service.title === 'VENDA' && onOpenBtuCalculator && (
+                        <button
+                          type="button"
+                          onClick={onOpenBtuCalculator}
+                          className="w-full cursor-pointer text-center text-xs font-semibold text-blue-700 underline-offset-4 hover:underline"
+                        >
+                          Calcular BTU ideal para o ambiente →
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               </div>

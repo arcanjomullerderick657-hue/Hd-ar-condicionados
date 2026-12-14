@@ -165,6 +165,23 @@ export function BookingSection({ onGoToCancel }: BookingSectionProps) {
   }, [selectedDate, equipmentCount, fetchDay]);
 
   useEffect(() => {
+    const refreshOnFocus = () => {
+      if (document.visibilityState === 'visible') {
+        fetchMonth(viewYear, viewMonth, equipmentCount, false);
+        if (selectedDate) {
+          fetchDay(selectedDate, equipmentCount);
+        }
+      }
+    };
+    window.addEventListener('focus', refreshOnFocus);
+    document.addEventListener('visibilitychange', refreshOnFocus);
+    return () => {
+      window.removeEventListener('focus', refreshOnFocus);
+      document.removeEventListener('visibilitychange', refreshOnFocus);
+    };
+  }, [fetchMonth, fetchDay, viewYear, viewMonth, equipmentCount, selectedDate]);
+
+  useEffect(() => {
     const recents = getRecentBookings();
     if (recents.length === 0) return;
     let active = true;

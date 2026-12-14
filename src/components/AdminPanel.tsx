@@ -105,6 +105,7 @@ export function AdminPanel({ onBackHome }: AdminPanelProps) {
   const [googleCalendars, setGoogleCalendars] = useState<GoogleCalendarSummary[]>([]);
   const [selectedCalendarId, setSelectedCalendarId] = useState<string>('primary');
   const [loadingCalendars, setLoadingCalendars] = useState(false);
+  const [pullingGoogle, setPullingGoogle] = useState(false);
   const [confirmModal, setConfirmModal] = useState<CalendarConfirmModalState | null>(
     null
   );
@@ -216,8 +217,88 @@ export function AdminPanel({ onBackHome }: AdminPanelProps) {
     return () => unsubscribe();
   }, []);
 
+  const showToast = useCallback((msg: string) => {
+    setActionSuccess(msg);
+    setTimeout(() => setActionSuccess(null), 4500);
+  }, []);
+
+  const pullGoogleBusySlots = useCallback(
+    async (
+      adminJwt: string,
+      gToken: string,
+      calId: string,
+      calLabel: string,
+      silent = false
+    ): Promise<boolean> => {
+      if (!silent) {
+        setPullingGoogle(true);
+      }
+      try {
+        const res = await fetch('/api/admin/calendar/pull', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminJwt}`,
+            'X-Google-Access-Token': gToken,
+          },
+          body: JSON.stringify({
+            calendarId: calId,
+            calendarLabel: calLabel,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 401 && data.code === 'GOOGLE_AUTH_EXPIRED') {
+          setGoogleToken(null);
+          setGoogleUserEmail(null);
+          setGoogleCalendars([]);
+          if (!silent) {
+            setDashError(
+              data.error || 'Sessão do Google Agenda expirou. Reconecte sua conta.'
+            );
+          }
+          return false;
+        }
+        if (!res.ok) {
+          if (!silent) {
+            setDashError(
+              data.error || 'Não foi possível importar os compromissos do Google Agenda.'
+            );
+          }
+          return false;
+        }
+
+        await fetchDashboard();
+        if (activeTab === 'blocks') {
+          await fetchDayPreview(blockDate);
+        }
+        if (!silent) {
+          const count = data.syncState?.importedEventsCount ?? 0;
+          showToast(
+            count > 0
+              ? `Google Agenda sincronizado: ${count} compromisso(s) bloqueando horários no site.`
+              : 'Google Agenda sincronizado. Nenhum conflito encontrado na agenda.'
+          );
+        }
+        return true;
+      } catch {
+        if (!silent) {
+          setDashError('Erro de conexão ao importar compromissos do Google Agenda.');
+        }
+        return false;
+      } finally {
+        if (!silent) {
+          setPullingGoogle(false);
+        }
+      }
+    },
+    [activeTab, blockDate, fetchDashboard, fetchDayPreview, showToast]
+  );
+
   const loadGoogleCalendars = useCallback(
-    async (adminJwt: string, gToken: string) => {
+    async (
+      adminJwt: string,
+      gToken: string
+    ): Promise<{ calendarId: string; calendarLabel: string }> => {
       setLoadingCalendars(true);
       try {
         const res = await fetch('/api/admin/calendar/calendars', {
@@ -232,16 +313,23 @@ export function AdminPanel({ onBackHome }: AdminPanelProps) {
           setGoogleUserEmail(null);
           setGoogleCalendars([]);
           setDashError(data.error || 'Sessão do Google Agenda expirou. Conecte novamente.');
-          return;
+          return { calendarId: 'primary', calendarLabel: 'Agenda Principal' };
         }
         if (res.ok && Array.isArray(data.calendars)) {
           const list = data.calendars as GoogleCalendarSummary[];
           setGoogleCalendars(list);
           if (list.length > 0) {
-            const primary = list.find((c) => c.primary) || list[0];
-            setSelectedCalendarId((prev) =>
-              list.some((c) => c.id === prev) ? prev : primary.id
-            );
+            const chosen =
+              list.find((c) => c.id === selectedCalendarId) ||
+              list.find((c) => c.primary) ||
+              list[0];
+            setSelectedCalendarId(chosen.id);
+            return {
+              calendarId: chosen.id,
+              calendarLabel: chosen.primary
+                ? `${chosen.summary} (Principal)`
+                : chosen.summary,
+            };
           }
         }
       } catch {
@@ -249,8 +337,9 @@ export function AdminPanel({ onBackHome }: AdminPanelProps) {
       } finally {
         setLoadingCalendars(false);
       }
+      return { calendarId: 'primary', calendarLabel: 'Agenda Principal' };
     },
-    []
+    [selectedCalendarId]
   );
 
   const handleConnectGoogle = async () => {
@@ -263,8 +352,32 @@ export function AdminPanel({ onBackHome }: AdminPanelProps) {
       setGoogleUserEmail(
         result.user.email || result.user.displayName || 'Conta Google conectada'
       );
-      await loadGoogleCalendars(authToken, result.accessToken);
-      showToast('Google Agenda conectado com sucesso.');
+      const chosenCal = await loadGoogleCalendars(authToken, result.accessToken);
+      await pullGoogleBusySlots(
+        authToken,
+        result.accessToken,
+        chosenCal.calendarId,
+        chosenCal.calendarLabel,
+        false
+      );
+
+      const list = dashboard?.bookings ?? [];
+      const toUpsert = list.filter(
+        (b) => b.status !== 'cancelled' && b.googleSyncStatus !== 'synced'
+      );
+      const toRemove = list.filter(
+        (b) =>
+          b.status === 'cancelled' &&
+          b.googleSyncStatus === 'needs_removal' &&
+          Boolean(b.googleEventId)
+      );
+      if (toUpsert.length > 0 || toRemove.length > 0) {
+        setConfirmModal({
+          kind: 'sync_batch',
+          toUpsert,
+          toRemove,
+        });
+      }
     } catch (err) {
       const message =
         err instanceof Error && err.message.includes('popup-closed-by-user')
@@ -288,16 +401,64 @@ export function AdminPanel({ onBackHome }: AdminPanelProps) {
     showToast('Conta Google desconectada deste painel.');
   };
 
+  const handleClearGoogleBusySlots = async () => {
+    if (!authToken) return;
+    setDashError(null);
+    try {
+      const res = await fetch('/api/admin/calendar/busy', {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setDashError(
+          data.error || 'Não foi possível limpar os horários importados.'
+        );
+        return;
+      }
+      showToast('Horários importados do Google Agenda removidos do site.');
+      await fetchDashboard();
+      if (activeTab === 'blocks') {
+        await fetchDayPreview(blockDate);
+      }
+    } catch {
+      setDashError('Erro de conexão ao limpar horários importados.');
+    }
+  };
+
   const selectedCalendarLabel = useMemo(() => {
     const found = googleCalendars.find((c) => c.id === selectedCalendarId);
     if (!found) return 'Agenda Principal';
     return found.primary ? `${found.summary} (Principal)` : found.summary;
   }, [googleCalendars, selectedCalendarId]);
 
+  useEffect(() => {
+    if (!authToken || !googleToken) return;
+    const interval = setInterval(() => {
+      pullGoogleBusySlots(
+        authToken,
+        googleToken,
+        selectedCalendarId,
+        selectedCalendarLabel,
+        true
+      );
+    }, 60000);
+    return () => clearInterval(interval);
+  }, [
+    authToken,
+    googleToken,
+    selectedCalendarId,
+    selectedCalendarLabel,
+    pullGoogleBusySlots,
+  ]);
+
   const pendingSyncItems = useMemo(() => {
     const list = dashboard?.bookings ?? [];
     const toUpsert = list.filter(
-      (b) => b.status === 'confirmed' && b.googleSyncStatus !== 'synced'
+      (b) =>
+        b.status !== 'cancelled' &&
+        (b.googleSyncStatus !== 'synced' ||
+          (b.googleCalendarId && b.googleCalendarId !== selectedCalendarId))
     );
     const toRemove = list.filter(
       (b) =>
@@ -306,12 +467,7 @@ export function AdminPanel({ onBackHome }: AdminPanelProps) {
         Boolean(b.googleEventId)
     );
     return { toUpsert, toRemove, total: toUpsert.length + toRemove.length };
-  }, [dashboard]);
-
-  const showToast = (msg: string) => {
-    setActionSuccess(msg);
-    setTimeout(() => setActionSuccess(null), 4500);
-  };
+  }, [dashboard, selectedCalendarId]);
 
   const handleSetupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -884,7 +1040,18 @@ export function AdminPanel({ onBackHome }: AdminPanelProps) {
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              onClick={fetchDashboard}
+              onClick={() => {
+                fetchDashboard();
+                if (authToken && googleToken) {
+                  pullGoogleBusySlots(
+                    authToken,
+                    googleToken,
+                    selectedCalendarId,
+                    selectedCalendarLabel,
+                    true
+                  );
+                }
+              }}
               className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -972,9 +1139,28 @@ export function AdminPanel({ onBackHome }: AdminPanelProps) {
                 </div>
                 <p className="mt-0.5 text-xs leading-relaxed text-slate-600">
                   {googleToken
-                    ? 'Ao confirmar ou cancelar agendamentos, você poderá sincronizar o evento diretamente com a agenda do celular.'
-                    : 'Conecte sua conta Google para enviar automaticamente atendimentos confirmados e remover cancelamentos da agenda do celular.'}
+                    ? 'Sincronização em duas vias ativa: compromissos do seu Google Agenda bloqueiam automaticamente os horários no site, e os agendamentos do site podem ser enviados para o celular.'
+                    : 'Conecte sua conta Google para importar compromissos ocupados para o site (bloqueando horários conflitantes) e enviar os agendamentos do site para o celular.'}
                 </p>
+                {dashboard?.googleSyncState?.lastPulledAt && (
+                  <p className="mt-1 font-mono text-[11px] text-slate-500 tabular-nums">
+                    Última importação ({dashboard.googleSyncState.calendarLabel}):{' '}
+                    {new Date(dashboard.googleSyncState.lastPulledAt).toLocaleString(
+                      'pt-BR',
+                      {
+                        timeZone: 'America/Sao_Paulo',
+                        day: '2-digit',
+                        month: '2-digit',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      }
+                    )}{' '}
+                    · {dashboard.googleSyncState.importedEventsCount}{' '}
+                    {dashboard.googleSyncState.importedEventsCount === 1
+                      ? 'compromisso bloqueando horários'
+                      : 'compromissos bloqueando horários'}
+                  </p>
+                )}
               </div>
             </div>
 
@@ -1027,7 +1213,25 @@ export function AdminPanel({ onBackHome }: AdminPanelProps) {
                       id="google-cal-select"
                       value={selectedCalendarId}
                       disabled={loadingCalendars}
-                      onChange={(e) => setSelectedCalendarId(e.target.value)}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        setSelectedCalendarId(nextId);
+                        const found = googleCalendars.find((c) => c.id === nextId);
+                        const nextLabel = found
+                          ? found.primary
+                            ? `${found.summary} (Principal)`
+                            : found.summary
+                          : 'Agenda Principal';
+                        if (authToken && googleToken) {
+                          pullGoogleBusySlots(
+                            authToken,
+                            googleToken,
+                            nextId,
+                            nextLabel,
+                            false
+                          );
+                        }
+                      }}
                       className="h-9 max-w-[230px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-900 focus:border-blue-600 focus:outline-none"
                     >
                       {googleCalendars.length === 0 ? (
@@ -1042,6 +1246,30 @@ export function AdminPanel({ onBackHome }: AdminPanelProps) {
                     </select>
                   </div>
 
+                  <button
+                    type="button"
+                    disabled={pullingGoogle}
+                    onClick={() => {
+                      if (authToken && googleToken) {
+                        pullGoogleBusySlots(
+                          authToken,
+                          googleToken,
+                          selectedCalendarId,
+                          selectedCalendarLabel,
+                          false
+                        );
+                      }
+                    }}
+                    className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 text-xs font-semibold text-blue-800 whitespace-nowrap transition-colors hover:bg-blue-100 disabled:opacity-60"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${pullingGoogle ? 'animate-spin' : ''}`}
+                    />
+                    <span>
+                      {pullingGoogle ? 'Importando...' : 'Importar do Google'}
+                    </span>
+                  </button>
+
                   {pendingSyncItems.total > 0 && (
                     <button
                       type="button"
@@ -1054,9 +1282,9 @@ export function AdminPanel({ onBackHome }: AdminPanelProps) {
                       }
                       className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 text-xs font-semibold text-white whitespace-nowrap transition-colors hover:bg-blue-800"
                     >
-                      <RefreshCw className="h-3.5 w-3.5" />
+                      <CalendarPlus className="h-3.5 w-3.5" />
                       <span>
-                        Sincronizar pendentes ({pendingSyncItems.total})
+                        Enviar p/ Google ({pendingSyncItems.total})
                       </span>
                     </button>
                   )}
@@ -1317,7 +1545,7 @@ export function AdminPanel({ onBackHome }: AdminPanelProps) {
                       )}
 
                       {googleToken &&
-                        b.status === 'confirmed' &&
+                        b.status !== 'cancelled' &&
                         b.googleSyncStatus !== 'synced' && (
                           <button
                             type="button"
@@ -1583,50 +1811,106 @@ export function AdminPanel({ onBackHome }: AdminPanelProps) {
               </div>
             </div>
 
-            {/* Lista de Bloqueios Ativos */}
-            <div className="rounded-2xl border border-slate-200 bg-white p-6 lg:col-span-6">
-              <h2 className="font-display text-lg font-bold text-slate-950">
-                Bloqueios Ativos
-              </h2>
-              <p className="mt-1 text-sm text-slate-600">
-                Libere datas ou horários bloqueados a qualquer momento.
-              </p>
+            {/* Lista de Bloqueios Ativos + Eventos Importados do Google */}
+            <div className="space-y-6 lg:col-span-6">
+              <div className="rounded-2xl border border-slate-200 bg-white p-6">
+                <h2 className="font-display text-lg font-bold text-slate-950">
+                  Bloqueios Ativos
+                </h2>
+                <p className="mt-1 text-sm text-slate-600">
+                  Libere datas ou horários bloqueados manualmente a qualquer momento.
+                </p>
 
-              {!dashboard || dashboard.blocks.length === 0 ? (
-                <div className="py-12 text-center text-sm text-slate-500">
-                  Nenhum bloqueio ativo no momento.
-                </div>
-              ) : (
-                <div className="mt-5 divide-y divide-slate-200">
-                  {dashboard.blocks.map((blk) => (
-                    <div
-                      key={blk.id}
-                      className="flex items-center justify-between gap-4 py-4"
-                    >
-                      <div>
-                        <p className="font-mono text-sm font-semibold text-slate-950 tabular-nums">
-                          {formatDateBR(blk.date)}{' '}
-                          <span className="font-sans font-medium text-blue-700">
-                            {blk.timeSlot ? `às ${blk.timeSlot}` : '· Dia inteiro'}
-                          </span>
-                        </p>
-                        {blk.reason && (
-                          <p className="mt-0.5 text-xs text-slate-600">{blk.reason}</p>
-                        )}
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteBlock(blk.id)}
-                        className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 transition-colors hover:border-blue-600 hover:bg-blue-50 hover:text-blue-800"
+                {!dashboard || dashboard.blocks.length === 0 ? (
+                  <div className="py-10 text-center text-sm text-slate-500">
+                    Nenhum bloqueio manual ativo no momento.
+                  </div>
+                ) : (
+                  <div className="mt-5 divide-y divide-slate-200">
+                    {dashboard.blocks.map((blk) => (
+                      <div
+                        key={blk.id}
+                        className="flex items-center justify-between gap-4 py-4"
                       >
-                        <Unlock className="h-3.5 w-3.5" />
-                        <span>Liberar</span>
-                      </button>
-                    </div>
-                  ))}
+                        <div>
+                          <p className="font-mono text-sm font-semibold text-slate-950 tabular-nums">
+                            {formatDateBR(blk.date)}{' '}
+                            <span className="font-sans font-medium text-blue-700">
+                              {blk.timeSlot ? `às ${blk.timeSlot}` : '· Dia inteiro'}
+                            </span>
+                          </p>
+                          {blk.reason && (
+                            <p className="mt-0.5 text-xs text-slate-600">{blk.reason}</p>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteBlock(blk.id)}
+                          className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 transition-colors hover:border-blue-600 hover:bg-blue-50 hover:text-blue-800"
+                        >
+                          <Unlock className="h-3.5 w-3.5" />
+                          <span>Liberar</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 bg-white p-6">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-display text-lg font-bold text-slate-950">
+                      Compromissos do Google Agenda
+                    </h2>
+                    <p className="mt-1 text-xs text-slate-600">
+                      Horários marcados na sua agenda pessoal que aparecem como ocupados no site.
+                    </p>
+                  </div>
+
+                  {dashboard && dashboard.googleBusyEvents.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearGoogleBusySlots}
+                      className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-700 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Limpar importados</span>
+                    </button>
+                  )}
                 </div>
-              )}
+
+                {!dashboard || dashboard.googleBusyEvents.length === 0 ? (
+                  <div className="py-8 text-center text-sm text-slate-500">
+                    Nenhum compromisso externo importado do Google Agenda no momento.
+                  </div>
+                ) : (
+                  <div className="mt-4 max-h-72 divide-y divide-slate-200 overflow-y-auto">
+                    {dashboard.googleBusyEvents.map((ev) => (
+                      <div
+                        key={ev.id}
+                        className="flex items-center justify-between gap-3 py-3"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-semibold text-slate-900">
+                            {ev.summary || 'Compromisso Google Agenda'}
+                          </p>
+                          <p className="mt-0.5 font-mono text-xs text-slate-600 tabular-nums">
+                            {formatDateBR(ev.date)} ·{' '}
+                            {ev.startMinutes === 0 && ev.endMinutes >= 1440
+                              ? 'Dia inteiro'
+                              : `${ev.startTime} às ${ev.endTime}`}
+                          </p>
+                        </div>
+                        <span className="shrink-0 font-mono text-[11px] font-semibold text-blue-700">
+                          Ocupando site
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         )}

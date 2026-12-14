@@ -94,6 +94,15 @@ export function Footer({ onNavigate }: FooterProps) {
               <li>
                 <button
                   type="button"
+                  onClick={() => onNavigate('home', 'calculadora-btu')}
+                  className="cursor-pointer text-slate-300 transition-colors hover:text-white"
+                >
+                  Calculadora de BTU
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
                   onClick={() => onNavigate('home', 'faq')}
                   className="cursor-pointer text-slate-300 transition-colors hover:text-white"
                 >

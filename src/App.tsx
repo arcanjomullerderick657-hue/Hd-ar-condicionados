@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { AboutSection } from './components/AboutSection';
 import { AdminPanel } from './components/AdminPanel';
 import { BookingSection } from './components/BookingSection';
+import { BtuCalculatorSection } from './components/BtuCalculatorSection';
 import { CancellationPage } from './components/CancellationPage';
 import { ContactSection } from './components/ContactSection';
 import { FaqSection } from './components/FaqSection';
@@ -105,7 +106,9 @@ export default function App() {
             />
             <ServicesSection
               onBookHigienizacao={() => navigate('home', 'agendamento')}
+              onOpenBtuCalculator={() => navigate('home', 'calculadora-btu')}
             />
+            <BtuCalculatorSection />
             <BookingSection onGoToCancel={handleGoToCancel} />
             <AboutSection />
             <FaqSection

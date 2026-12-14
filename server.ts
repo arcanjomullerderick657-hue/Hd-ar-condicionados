@@ -4,7 +4,9 @@ import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import {
+  addDaysToDateString,
   cancelBookingByCode,
+  clearGoogleBusySlots,
   consumeNextWhatsAppNumber,
   createBlockedSlot,
   createBooking,
@@ -13,13 +15,18 @@ import {
   getAdminConfigState,
   getAdminDashboardData,
   getBookingById,
+  getCalendarSettings,
   getDayAvailability,
+  getKnownSiteGoogleEventIds,
   getMonthAvailability,
+  getSaoPauloNow,
   lookupBookingByCode,
   lookupBookingsByPhoneAndDate,
   minutesToTime,
+  replaceGoogleBusySlots,
   setupInitialAdmin,
   timeToMinutes,
+  toSaoPauloDateAndMinutes,
   updateBookingCalendarSync,
   updateBookingStatus,
   updateCalendarSettings,
@@ -108,8 +115,11 @@ function buildGoogleCalendarEventPayload(booking: BookingRecord) {
   const endHHMM = minutesToTime(endMin);
   const slotsFormatted = formatSlotListPT(booking.reservedSlots);
 
+  const statusTag = booking.status === 'confirmed' ? 'Confirmado' : 'Pendente';
+
   const descriptionLines = [
     'Serviço: Higienização de Ar-Condicionado — HD AR-CONDICIONADOS',
+    `Status no site: ${statusTag}`,
     `Código da reserva: ${booking.code}`,
     `Cliente: ${booking.customerName}`,
     `Telefone / WhatsApp: ${booking.customerPhone}`,
@@ -122,7 +132,7 @@ function buildGoogleCalendarEventPayload(booking: BookingRecord) {
   }
 
   return {
-    summary: `Higienização (${booking.equipmentCount}x) — ${booking.customerName} [${booking.code}]`,
+    summary: `Higienização (${booking.equipmentCount}x) — ${booking.customerName} [${booking.code}] (${statusTag})`,
     location: booking.customerAddress,
     description: descriptionLines.join('\n'),
     start: {
@@ -607,6 +617,204 @@ async function startServer() {
       } catch {
         res.status(502).json({
           error: 'Erro de comunicação ao consultar suas agendas do Google.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/calendar/pull',
+    requireAdmin,
+    async (req: Request, res: Response) => {
+      const googleToken = extractGoogleAccessToken(req);
+      if (!googleToken) {
+        res.status(401).json({
+          error: 'Conecte sua conta Google Agenda primeiro.',
+          code: 'GOOGLE_AUTH_REQUIRED',
+        });
+        return;
+      }
+
+      const targetCalendarId =
+        typeof req.body?.calendarId === 'string' && req.body.calendarId.trim().length > 0
+          ? req.body.calendarId.trim()
+          : 'primary';
+      const calendarLabel =
+        typeof req.body?.calendarLabel === 'string' && req.body.calendarLabel.trim().length > 0
+          ? req.body.calendarLabel.trim()
+          : 'Agenda Principal';
+
+      try {
+        const now = getSaoPauloNow();
+        const settings = getCalendarSettings();
+        const maxDate = addDaysToDateString(now.date, settings.maxAdvanceDays);
+        const timeMin = `${now.date}T00:00:00-03:00`;
+        const timeMax = `${maxDate}T23:59:59-03:00`;
+
+        type GoogleEventItem = {
+          id?: string;
+          status?: string;
+          transparency?: string;
+          summary?: string;
+          start?: { dateTime?: string; date?: string };
+          end?: { dateTime?: string; date?: string };
+        };
+
+        const allItems: GoogleEventItem[] = [];
+        let pageToken: string | undefined;
+
+        for (let page = 0; page < 8; page++) {
+          const url = new URL(
+            `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(targetCalendarId)}/events`
+          );
+          url.searchParams.set('singleEvents', 'true');
+          url.searchParams.set('orderBy', 'startTime');
+          url.searchParams.set('timeMin', timeMin);
+          url.searchParams.set('timeMax', timeMax);
+          url.searchParams.set('maxResults', '250');
+          if (pageToken) {
+            url.searchParams.set('pageToken', pageToken);
+          }
+
+          const gRes = await fetch(url.toString(), {
+            headers: { Authorization: `Bearer ${googleToken}` },
+          });
+
+          if (gRes.status === 401) {
+            res.status(401).json({
+              error: 'Sessão do Google Agenda expirou. Reconecte sua conta Google.',
+              code: 'GOOGLE_AUTH_EXPIRED',
+            });
+            return;
+          }
+
+          const data = (await gRes.json().catch(() => ({}))) as {
+            items?: GoogleEventItem[];
+            nextPageToken?: string;
+            error?: { message?: string };
+          };
+
+          if (!gRes.ok) {
+            res.status(502).json({
+              error:
+                data.error?.message ||
+                'Não foi possível importar os compromissos do Google Agenda.',
+            });
+            return;
+          }
+
+          if (Array.isArray(data.items)) {
+            allItems.push(...data.items);
+          }
+          if (!data.nextPageToken) {
+            break;
+          }
+          pageToken = data.nextPageToken;
+        }
+
+        const knownSiteIds = getKnownSiteGoogleEventIds();
+        const entries: Array<{
+          googleEventId: string;
+          date: string;
+          startMinutes: number;
+          endMinutes: number;
+          summary: string;
+        }> = [];
+        const importedUniqueIds = new Set<string>();
+
+        for (const item of allItems) {
+          if (!item.id) continue;
+          if (item.status === 'cancelled') continue;
+          if (item.transparency === 'transparent') continue;
+          if (knownSiteIds.has(item.id)) continue;
+
+          const summary = (item.summary || 'Compromisso Google Agenda').trim();
+
+          if (item.start?.dateTime && item.end?.dateTime) {
+            const startDt = new Date(item.start.dateTime);
+            const endDt = new Date(item.end.dateTime);
+            if (
+              Number.isNaN(startDt.getTime()) ||
+              Number.isNaN(endDt.getTime()) ||
+              endDt.getTime() <= startDt.getTime()
+            ) {
+              continue;
+            }
+
+            const startSP = toSaoPauloDateAndMinutes(startDt);
+            const endSP = toSaoPauloDateAndMinutes(endDt);
+            let cursor = startSP.date;
+            let guard = 0;
+
+            while (cursor <= endSP.date && guard < 200) {
+              guard += 1;
+              if (cursor >= now.date && cursor <= maxDate) {
+                const startMin = cursor === startSP.date ? startSP.minutesOfDay : 0;
+                const endMin = cursor === endSP.date ? endSP.minutesOfDay : 1440;
+                if (endMin > startMin) {
+                  entries.push({
+                    googleEventId: item.id,
+                    date: cursor,
+                    startMinutes: startMin,
+                    endMinutes: endMin,
+                    summary,
+                  });
+                  importedUniqueIds.add(item.id);
+                }
+              }
+              cursor = addDaysToDateString(cursor, 1);
+            }
+          } else if (item.start?.date && item.end?.date) {
+            let cursor = item.start.date;
+            const endExclusive = item.end.date;
+            let guard = 0;
+
+            while (cursor < endExclusive && guard < 200) {
+              guard += 1;
+              if (cursor >= now.date && cursor <= maxDate) {
+                entries.push({
+                  googleEventId: item.id,
+                  date: cursor,
+                  startMinutes: 0,
+                  endMinutes: 1440,
+                  summary,
+                });
+                importedUniqueIds.add(item.id);
+              }
+              cursor = addDaysToDateString(cursor, 1);
+            }
+          }
+        }
+
+        const syncState = replaceGoogleBusySlots({
+          calendarId: targetCalendarId,
+          calendarLabel,
+          entries,
+          uniqueEventsCount: importedUniqueIds.size,
+        });
+
+        res.json({
+          syncState,
+          busySlotsCount: entries.length,
+        });
+      } catch {
+        res.status(502).json({
+          error: 'Erro de comunicação ao importar eventos do Google Agenda.',
+        });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/admin/calendar/busy',
+    requireAdmin,
+    (_req: Request, res: Response) => {
+      try {
+        const syncState = clearGoogleBusySlots();
+        res.json({ syncState });
+      } catch {
+        res.status(500).json({
+          error: 'Não foi possível limpar os horários importados do Google Agenda.',
         });
       }
     }
